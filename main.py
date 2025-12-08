@@ -83,7 +83,7 @@ def save_sent_report(modality: str, patients: int, studies: int, user) -> None:
         writer.writerow([today, modality, patients, studies, user.id, sender_name, timestamp])
 
 
-# Включаем логирование для отладки
+# Включаем логирование для отладки fda
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
