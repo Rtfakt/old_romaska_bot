@@ -8,23 +8,65 @@ import logging
 import csv
 import os
 import random
+from dotenv import load_dotenv
 
-# добавь возможность добавлять неявки и платных пациентов
+# Загрузка переменных окружения
+load_dotenv()
+
 # Настройка логирования для httpx - убираем INFO сообщения
 httpx_logger = logging.getLogger("httpx")
 httpx_logger.setLevel(logging.WARNING)
 
-# Добавьте список администраторов
-ADMIN_IDS = [308775173]  # Ваш ID и других администраторов
+# Загрузка конфигурации из переменных окружения
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+GROUP_CHAT_ID = int(os.getenv("GROUP_CHAT_ID"))
+TEST_MODE = os.getenv("TEST_MODE", "False").lower() == "true"
 
-# Файл для хранения истории отправленных отчетов
+# Парсинг списка разрешенных пользователей
+ALLOWED_USERS = []
+allowed_users_str = os.getenv("ALLOWED_USERS", "")
+if allowed_users_str:
+    for item in allowed_users_str.split(','):
+        try:
+            user_id_str, description = item.split(':', 1)
+            ALLOWED_USERS.append((int(user_id_str), description.strip()))
+        except ValueError:
+            logger.error(f"Ошибка парсинга пользователя: {item}")
+
+# Парсинг списка администраторов
+ADMIN_IDS = []
+admin_ids_str = os.getenv("ADMIN_IDS", "")
+if admin_ids_str:
+    ADMIN_IDS = [int(id_str) for id_str in admin_ids_str.split(',')]
+
+# Настройки PACS
+PACS_IP = os.getenv("PACS_IP")
+PACS_PORT = int(os.getenv("PACS_PORT", 104))
+PACS_AE_TITLE = os.getenv("PACS_AE_TITLE")
+CLIENT_AE_TITLE = os.getenv("CLIENT_AE_TITLE")
+
+# Извлекаем список ID для проверки доступа
+ALLOWED_CHAT_IDS = [user[0] for user in ALLOWED_USERS]
+
+# Файлы для хранения данных
 SENT_REPORTS_FILE = 'sent_reports.csv'
-
-# Файл для хранения запланированных отчетов
 SCHEDULED_REPORTS_FILE = 'scheduled_reports.csv'
+REPORT_LOG_FILE = 'report_log.csv'
 
-# Флаг для тестирования
-TEST_MODE = True  # Установите False для рабочего режима
+# Включаем логирование для отладки
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+
+def get_user_description(chat_id: int) -> str:
+    """Получает описание пользователя по его ID"""
+    for user_id, description in ALLOWED_USERS:
+        if user_id == chat_id:
+            return description
+    return f"Неизвестный пользователь ({chat_id})"
 
 
 async def view_logs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -36,20 +78,24 @@ async def view_logs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     try:
-        with open('report_log.csv', 'r', encoding='utf-8') as csvfile:
+        if not os.path.exists(REPORT_LOG_FILE):
+            await update.message.reply_text("📊 Логи пусты.")
+            return
+
+        with open(REPORT_LOG_FILE, 'r', encoding='utf-8') as csvfile:
             content = csvfile.read()
             if not content:
                 await update.message.reply_text("📊 Логи пусты.")
                 return
 
-            # Отправляем файл с логами
             await update.message.reply_document(
-                document=open('report_log.csv', 'rb'),
+                document=open(REPORT_LOG_FILE, 'rb'),
                 filename='report_log.csv',
                 caption='📊 Логи отправки отчетов'
             )
-    except FileNotFoundError:
-        await update.message.reply_text("❌ Файл логов не найден.")
+    except Exception as e:
+        logger.error(f"Error viewing logs: {e}")
+        await update.message.reply_text(f"❌ Ошибка при получении логов: {str(e)}")
 
 
 def init_sent_reports_file():
@@ -78,7 +124,6 @@ def save_scheduled_report(modality: str, patients: int, studies: int, user, sche
 
     with open(SCHEDULED_REPORTS_FILE, 'a', newline='', encoding='utf-8') as file:
         writer = csv.writer(file)
-        # Сохраняем stats как строку
         import json
         stats_str = json.dumps(stats)
         writer.writerow(
@@ -91,7 +136,6 @@ def remove_scheduled_report(modality: str, patients: int, studies: int, user_id:
     if not os.path.exists(SCHEDULED_REPORTS_FILE):
         return
 
-    # Читаем все записи, кроме той, которую нужно удалить
     rows = []
     with open(SCHEDULED_REPORTS_FILE, 'r', newline='', encoding='utf-8') as file:
         reader = csv.reader(file)
@@ -100,14 +144,12 @@ def remove_scheduled_report(modality: str, patients: int, studies: int, user_id:
 
         for row in reader:
             if len(row) >= 8:
-                # Проверяем, не является ли это записью для удаления
                 if not (row[0] == modality and
                         int(row[1]) == patients and
                         int(row[2]) == studies and
                         int(row[3]) == user_id):
                     rows.append(row)
 
-    # Перезаписываем файл
     with open(SCHEDULED_REPORTS_FILE, 'w', newline='', encoding='utf-8') as file:
         writer = csv.writer(file)
         writer.writerows(rows)
@@ -136,7 +178,6 @@ def save_sent_report(modality: str, patients: int, studies: int, user, scheduled
     """Сохраняет информацию об отправленном отчете"""
     today = datetime.now().strftime('%Y-%m-%d')
     timestamp = datetime.now().isoformat()
-
     sender_name = get_sender_info(user)
 
     with open(SENT_REPORTS_FILE, 'a', newline='', encoding='utf-8') as file:
@@ -147,25 +188,17 @@ def save_sent_report(modality: str, patients: int, studies: int, user, scheduled
 
 def get_random_schedule_time() -> datetime:
     """Генерирует случайное время отправки между 19:30 и 20:00"""
-    # Для тестирования: возвращаем время через 2 минуты от текущего
-    #if TEST_MODE:
-        # Для тестирования: время через 1 минуту
-    #   return datetime.now() + timedelta(minutes=1)
+    if TEST_MODE:
+        return datetime.now() + timedelta(minutes=1)
 
-    # Рабочий режим (оригинальный код)
     now = datetime.now()
 
-    # Если сейчас уже после 20:00, возвращаем текущее время для немедленной отправки
     if now.hour >= 20 or (now.hour == 19 and now.minute > 0):
         return now
 
-    # Генерируем случайное время между 19:30 и 20:00
     random_minute = random.randint(30, 59)
-
-    # Создаем объект datetime на сегодня с нужным временем
     schedule_time = datetime.now().replace(hour=19, minute=random_minute, second=0, microsecond=0)
 
-    # Если текущее время уже позже запланированного, отправляем сегодня в 20:00
     if now > schedule_time:
         schedule_time = datetime.now().replace(hour=20, minute=0, second=0, microsecond=0)
 
@@ -175,11 +208,9 @@ def get_random_schedule_time() -> datetime:
 async def send_report_to_group(context: ContextTypes.DEFAULT_TYPE, modality: str, stats: dict, user,
                                scheduled: bool = False) -> tuple:
     """Отправляет отчет в группу и возвращает результат"""
-    # Определяем количество исследований в зависимости от модальности
     studies_count = stats['total_images'] if modality == 'RF' else stats['total_studies']
     patients_count = stats['unique_patients']
 
-    # Проверяем, не был ли уже отправлен такой же отчет сегодня
     if is_report_sent_today(modality, patients_count, studies_count):
         return False, "Отчет с такими же данными уже был отправлен сегодня."
 
@@ -205,7 +236,6 @@ async def send_report_to_group(context: ContextTypes.DEFAULT_TYPE, modality: str
             f"📋 Всего исследований: {stats['total_studies']}"
         )
 
-    # Добавляем информацию об отправителе
     sender_info = get_sender_info(user)
 
     if scheduled:
@@ -219,9 +249,7 @@ async def send_report_to_group(context: ContextTypes.DEFAULT_TYPE, modality: str
             text=report_text_with_sender
         )
 
-        # Сохраняем информацию об отправленном отчете
         save_sent_report(modality, patients_count, studies_count, user, scheduled)
-
         return True, report_text
     except Exception as e:
         logger.error(f"Error sending message to group: {e}")
@@ -238,7 +266,6 @@ async def check_scheduled_reports(context: ContextTypes.DEFAULT_TYPE):
     now = datetime.now()
     reports_to_send = []
 
-    # Читаем все запланированные отчеты
     with open(SCHEDULED_REPORTS_FILE, 'r', newline='', encoding='utf-8') as file:
         reader = csv.reader(file)
         header = next(reader)
@@ -254,17 +281,14 @@ async def check_scheduled_reports(context: ContextTypes.DEFAULT_TYPE):
                 chat_id = int(row[7])
                 stats_str = row[8]
 
-                # Проверяем, активен ли отчет
                 if status == 'scheduled':
                     try:
                         scheduled_time = datetime.fromisoformat(scheduled_time_str)
 
-                        # Если время наступило
                         if now >= scheduled_time:
                             import json
                             stats = json.loads(stats_str)
 
-                            # Добавляем в список на отправку
                             reports_to_send.append({
                                 'modality': modality,
                                 'patients': patients,
@@ -277,20 +301,17 @@ async def check_scheduled_reports(context: ContextTypes.DEFAULT_TYPE):
                     except Exception as e:
                         logger.error(f"Ошибка при обработке запланированного отчета: {e}")
 
-    # Отправляем отчеты
     for report in reports_to_send:
         try:
-            # Создаем объект пользователя
             class SimpleUser:
                 def __init__(self, user_id, row):
                     self.id = user_id
-                    self.first_name = row[4]  # sender_name
+                    self.first_name = row[4]
                     self.last_name = ""
                     self.username = None
 
             user = SimpleUser(report['user_id'], report['row'])
 
-            # Отправляем отчет
             success, result = await send_report_to_group(
                 context,
                 report['modality'],
@@ -300,7 +321,6 @@ async def check_scheduled_reports(context: ContextTypes.DEFAULT_TYPE):
             )
 
             if success:
-                # Удаляем из запланированных
                 remove_scheduled_report(
                     report['modality'],
                     report['patients'],
@@ -308,7 +328,6 @@ async def check_scheduled_reports(context: ContextTypes.DEFAULT_TYPE):
                     report['user_id']
                 )
 
-                # Уведомляем пользователя
                 try:
                     await context.bot.send_message(
                         chat_id=report['chat_id'],
@@ -324,35 +343,17 @@ async def check_scheduled_reports(context: ContextTypes.DEFAULT_TYPE):
             logger.error(f"Ошибка при отправке запланированного отчета: {e}")
 
 
-# Включаем логирование для отладки
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
-
-# ID группы, которой разрешен доступ к боту
-ALLOWED_CHAT_IDS = [-4820489782, -4824648630, 308775173, 624018798, 6667356785, 1177995604, 5696249390, 1352149603,
-                    339979385, 58642142,
-                    2030347814, 265921420,
-                    6641122938]  # xrayDepartament, олд Ром, я, Давид, Алла, Мария, Иван, Марго, Алена, Лена, Джамбулат, Леван, Ольга владимировна
-
-# ID общей группы для отправки отчетов
-GROUP_CHAT_ID = -4824648630  # основная группа -4824648630,  тестовая группа -5012416317, xray departament -4820489782
-
 # Инициализируем файлы при запуске
 init_sent_reports_file()
 init_scheduled_reports_file()
 
 
-# Функция проверки доступа
 def check_access(chat_id: int) -> bool:
     """Проверяет, есть ли у пользователя доступ к боту"""
     logger.info(f"Checking access for chat_id: {chat_id}")
     return chat_id in ALLOWED_CHAT_IDS
 
 
-# Функция для создания главного меню с модальностями
 def create_main_menu_keyboard() -> InlineKeyboardMarkup:
     """Создает клавиатуру с кнопками модальностей"""
     keyboard = [
@@ -365,7 +366,6 @@ def create_main_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(keyboard)
 
 
-# Функция для создания клавиатуры с кнопками управления отчетом (вертикальное расположение)
 def create_report_keyboard(modality: str, stats: dict) -> InlineKeyboardMarkup:
     """Создает клавиатуру с вертикальными кнопками для управления отчетом"""
     keyboard = [
@@ -378,7 +378,6 @@ def create_report_keyboard(modality: str, stats: dict) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(keyboard)
 
 
-# Функция для создания клавиатуры помощи с кнопкой "Назад"
 def create_help_keyboard() -> InlineKeyboardMarkup:
     """Создает клавиатуру для раздела помощи"""
     keyboard = [
@@ -387,10 +386,8 @@ def create_help_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(keyboard)
 
 
-# Функция для получения статистики в асинхронном режиме
 async def get_modality_report(modality: str, level: str) -> str:
     """Асинхронная обертка для получения статистики модальности"""
-    # Запускаем синхронную функцию в отдельном потоке
     stats = await asyncio.get_event_loop().run_in_executor(
         None, get_modality_statistics, modality, level
     )
@@ -400,7 +397,6 @@ async def get_modality_report(modality: str, level: str) -> str:
     if not stats:
         return f"❌ Не удалось получить данные для {modality} за {today_display}", None
 
-    # Формируем отчет в зависимости от модальности
     modality_names = {
         'RF': 'РЕНТГЕНОЛОГИЧЕСКИХ',
         'MG': 'МАММОГРАФИЧЕСКИХ',
@@ -426,7 +422,6 @@ async def get_modality_report(modality: str, level: str) -> str:
     return report, stats
 
 
-# Функция для получения информации об отправителе
 def get_sender_info(user) -> str:
     """Форматирует информацию об отправителе"""
     sender_name = user.first_name or ""
@@ -438,7 +433,6 @@ def get_sender_info(user) -> str:
     return sender_name.strip()
 
 
-# Функция для создания сообщения с запланированной отправкой
 def create_scheduled_report_message(modality: str, stats: dict, schedule_time: datetime) -> tuple[
     str, InlineKeyboardMarkup]:
     """Создает сообщение с отчетом и информацией о запланированной отправке"""
@@ -466,7 +460,6 @@ def create_scheduled_report_message(modality: str, stats: dict, schedule_time: d
             f"📋 Всего исследований: {stats['total_studies']}"
         )
 
-    # Добавляем информацию о запланированной отправке
     full_report_text = (
         f"⏰ *ОТЧЕТ БУДЕТ ОТПРАВЛЕН ПОЗЖЕ*\n"
         f"🕐 Время отправки: {schedule_time.strftime('%H:%M:%S')}\n\n"
@@ -476,7 +469,6 @@ def create_scheduled_report_message(modality: str, stats: dict, schedule_time: d
     return full_report_text, create_report_keyboard(modality, stats)
 
 
-# Функция для создания обычного отчета без уведомления о планировании
 def create_regular_report_message(modality: str, stats: dict) -> tuple[str, InlineKeyboardMarkup]:
     """Создает обычное сообщение с отчетом"""
     today_display = datetime.now().strftime('%d.%m.%Y')
@@ -506,15 +498,12 @@ def create_regular_report_message(modality: str, stats: dict) -> tuple[str, Inli
     return report_text, create_report_keyboard(modality, stats)
 
 
-# Обработчик команды /start
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
-    logger.info(f"Start command received from chat_id: {chat_id}")
+    logger.info(f"Start command received from chat_id: {chat_id} ({get_user_description(chat_id)})")
 
-    # Сохраняем chat_id в user_data для использования в запланированных задачах
     context.user_data['chat_id'] = chat_id
 
-    # Проверяем доступ
     if not check_access(chat_id):
         await update.message.reply_text("❌ Доступ запрещен. Бот доступен только для участников определенной группы.")
         return
@@ -528,12 +517,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
-# Функция для отображения главного меню
 async def show_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     chat_id = update.effective_chat.id
 
-    # Проверяем доступ
     if not check_access(chat_id):
         await query.answer("❌ Доступ запрещен", show_alert=True)
         return
@@ -549,7 +536,6 @@ async def show_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     )
 
 
-# Функция для обновления сообщения с отчетом
 async def update_report_message(context: ContextTypes.DEFAULT_TYPE, chat_id: int, message_id: int,
                                 modality: str, stats: dict, schedule_time: datetime = None) -> None:
     """Обновляет сообщение с отчетом"""
@@ -568,25 +554,21 @@ async def update_report_message(context: ContextTypes.DEFAULT_TYPE, chat_id: int
     except BadRequest as e:
         if "Message to edit not found" in str(e):
             logger.warning(f"Message {message_id} not found, sending new message")
-            # Если сообщение не найдено, отправляем новое
             new_message = await context.bot.send_message(
                 chat_id=chat_id,
                 text=report_text,
                 reply_markup=reply_markup
             )
-            # Сохраняем новый message_id для будущих обновлений
             context.user_data['last_report_message_id'] = new_message.message_id
         else:
             raise e
 
 
-# Обработчик нажатий на кнопки
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     chat_id = update.effective_chat.id
-    logger.info(f"Button press from chat_id: {chat_id}, data: {query.data}")
+    logger.info(f"Button press from chat_id: {chat_id} ({get_user_description(chat_id)}), data: {query.data}")
 
-    # Проверяем доступ
     if not check_access(chat_id):
         await query.answer("❌ Доступ запрещен", show_alert=True)
         return
@@ -595,12 +577,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     data = query.data
 
-    # Обработка кнопки "Назад к выбору модальностей"
     if data == 'back_to_main':
         await show_main_menu(update, context)
         return
 
-    # Обработка кнопок редактирования и отправки
     if data.startswith('edit_patients_'):
         modality = data.replace('edit_patients_', '')
         context.user_data['editing'] = {
@@ -632,17 +612,14 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     elif data.startswith('send_group_'):
         modality = data.replace('send_group_', '')
 
-        # Получаем текущую статистику из user_data или запрашиваем заново
         stats_key = f'stats_{modality}'
         if stats_key in context.user_data:
             stats = context.user_data[stats_key]
         else:
-            # Если статистики нет в кеше, запрашиваем заново
             level = 'SERIES' if modality == 'RF' else 'STUDY'
             _, stats = await get_modality_report(modality, level)
             context.user_data[stats_key] = stats
 
-        # Отправляем отчет в группу
         success, result = await send_report_to_group(context, modality, stats, update.callback_query.from_user)
 
         modality_names = {
@@ -668,29 +645,21 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     elif data.startswith('send_later_'):
         modality = data.replace('send_later_', '')
 
-        # Получаем текущую статистику из user_data или запрашиваем заново
         stats_key = f'stats_{modality}'
         if stats_key in context.user_data:
             stats = context.user_data[stats_key]
         else:
-            # Если статистики нет в кеше, запрашиваем заново
             level = 'SERIES' if modality == 'RF' else 'STUDY'
             _, stats = await get_modality_report(modality, level)
             context.user_data[stats_key] = stats
 
-        # Определяем количество исследований в зависимости от модальности
         studies_count = stats['total_images'] if modality == 'RF' else stats['total_studies']
         patients_count = stats['unique_patients']
 
-        # Получаем время отправки
         schedule_time = get_random_schedule_time()
-
-        # Проверяем текущее время
         now = datetime.now()
 
-        # Если время отправки уже прошло, отправляем немедленно
         if schedule_time <= now:
-            # Отправляем отчет в группу
             success, result = await send_report_to_group(context, modality, stats, update.callback_query.from_user)
 
             modality_names = {
@@ -713,14 +682,11 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 )
             return
         else:
-            # Сохраняем запланированный отчет
             save_scheduled_report(modality, patients_count, studies_count, update.callback_query.from_user,
                                   schedule_time, chat_id, stats)
 
-            # Обновляем сообщение с отчетом, добавляя информацию о запланированной отправке
             await update_report_message(context, chat_id, query.message.message_id, modality, stats, schedule_time)
 
-            # Не отправляем отдельное сообщение - вся информация уже в сообщении с отчетом
             logger.info(f"📅 Отчет по {modality} запланирован на {schedule_time.strftime('%H:%M:%S')}")
             return
 
@@ -730,7 +696,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await show_main_menu(update, context)
             return
 
-        # Получаем статистику из кеша или запрашиваем заново
         stats_key = f'stats_{modality}'
         if stats_key in context.user_data:
             stats = context.user_data[stats_key]
@@ -739,11 +704,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             _, stats = await get_modality_report(modality, level)
             context.user_data[stats_key] = stats
 
-        # Обновляем отчет
         await update_report_message(context, chat_id, query.message.message_id, modality, stats)
         return
 
-    # Отправляем сообщение о загрузке
     loading_message = await query.edit_message_text(text="⏳ Загружаю данные с PACS...")
 
     try:
@@ -793,7 +756,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await query.edit_message_text(text=text)
             return
 
-        # Для отчетов по модальностям показываем дополнительные кнопки
         if data in ['RG', 'MG', 'CT', 'MR']:
             reply_markup = create_report_keyboard(modality, stats)
             await query.edit_message_text(text=text, reply_markup=reply_markup)
@@ -806,27 +768,22 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await query.edit_message_text(text=error_text)
 
 
-# Обработчик текстовых сообщений для редактирования данных
 async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
     text = update.message.text
 
-    # Проверяем доступ
     if not check_access(chat_id):
         await update.message.reply_text(
             "❌ Доступ запрещен. Бот доступен только для врачей и лаборантов отделения лучевой диагностики.")
         return
 
-    # Проверяем, находится ли пользователь в режиме редактирования
     if 'editing' in context.user_data:
         editing = context.user_data['editing']
         modality = editing['modality']
         field = editing['field']
 
-        # Получаем ID сообщения с отчетом из контекста
         report_message_id = editing.get('report_message_id')
         if not report_message_id:
-            # Если нет сохраненного ID, используем предыдущее сообщение
             report_message_id = update.message.message_id - 1
 
         try:
@@ -835,7 +792,6 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 await update.message.reply_text("❌ Значение не может быть отрицательным. Попробуйте снова.")
                 return
 
-            # Обновляем статистику в user_data
             stats_key = f'stats_{modality}'
             if stats_key in context.user_data:
                 stats = context.user_data[stats_key]
@@ -850,7 +806,6 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
                 context.user_data[stats_key] = stats
 
-                # Обновляем сообщение с отчетом
                 await update_report_message(
                     context,
                     chat_id,
@@ -859,13 +814,11 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                     stats
                 )
 
-                # Удаляем сообщение с вводом
                 try:
                     await context.bot.delete_message(chat_id=chat_id, message_id=update.message.message_id)
                 except BadRequest as e:
                     logger.warning(f"Could not delete message: {e}")
 
-                # Очищаем состояние редактирования
                 del context.user_data['editing']
 
             else:
@@ -883,21 +836,26 @@ async def scheduled_reports_checker(context: ContextTypes.DEFAULT_TYPE):
 
 
 def main() -> None:
-    # Создаем Application
+    # Проверка обязательных переменных
+    if not BOT_TOKEN:
+        logger.error("❌ BOT_TOKEN не задан в .env файле")
+        return
+
+    if not GROUP_CHAT_ID:
+        logger.error("❌ GROUP_CHAT_ID не задан в .env файле")
+        return
+
     application = Application.builder() \
-        .token("8334858195:AAEJ2JjNROs3jQlnvYKZJCtjyFVPvs-JOVA") \
+        .token(BOT_TOKEN) \
         .build()
 
-    # Добавляем обработчики
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CallbackQueryHandler(button_handler))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_input))
     application.add_handler(CommandHandler("logs", view_logs))
 
-    # Запускаем периодическую проверку запланированных отчетов
     job_queue = application.job_queue
     if job_queue:
-        # Проверяем каждые 30 секунд (для тестирования)
         job_queue.run_repeating(scheduled_reports_checker, interval=30, first=10)
         logger.info("🔄 Запущена периодическая проверка запланированных отчетов (каждые 30 сек)")
     else:
@@ -905,10 +863,21 @@ def main() -> None:
 
     print("🤖 Бот запущен...")
     print("📅 Периодическая проверка запланированных отчетов запущена")
+
+    # Вывод информации о конфигурации
+    print(f"\n⚙️ Конфигурация бота:")
+    print(f"   Группа для отчетов: {GROUP_CHAT_ID}")
+    print(f"   Разрешенных пользователей: {len(ALLOWED_CHAT_IDS)}")
+    print(f"   Администраторов: {len(ADMIN_IDS)}")
+    print(f"   Режим тестирования: {'ВКЛЮЧЕН' if TEST_MODE else 'ВЫКЛЮЧЕН'}")
+    print(f"   PACS сервер: {PACS_IP}:{PACS_PORT}")
+    print(f"   PACS AE Title: {PACS_AE_TITLE}")
+    print(f"   Client AE Title: {CLIENT_AE_TITLE}")
+
     if TEST_MODE:
-        print("⚙️ Режим тестирования: отчеты запланируются на 1 минуту вперед")
+        print("   ⚠️  Отчеты запланируются на 1 минуту вперед")
     else:
-        print("⚙️ Рабочий режим: отчеты будут запланированы на 19:30-20:00")
+        print("   ⏰ Отчеты будут запланированы на 19:30-20:00")
 
     application.run_polling()
 

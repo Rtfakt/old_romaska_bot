@@ -1,15 +1,19 @@
+import os
+
 from pynetdicom import AE
 from pynetdicom.sop_class import PatientRootQueryRetrieveInformationModelFind
 from pydicom.dataset import Dataset
 from datetime import datetime
+from dotenv import load_dotenv
 
+load_dotenv()
 
 class PACSQuery:
     def __init__(self):
-        self.pacs_ip = '10.251.11.10'
-        self.pacs_port = 104
-        self.pacs_ae_title = 'AE_ARCH1'
-        self.client_ae_title = '111kab1'
+        self.pacs_ip = os.getenv('PACS_IP')
+        self.pacs_port = int(os.getenv('PACS_PORT'))
+        self.pacs_ae_title = os.getenv('PACS_AE_TITLE')
+        self.client_ae_title = os.getenv('CLIENT_AE_TITLE')
         self.today = datetime.now().strftime('%Y%m%d')
         self.today_display = datetime.now().strftime('%d.%m.%Y')
 
