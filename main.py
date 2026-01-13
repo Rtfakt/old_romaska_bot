@@ -343,7 +343,7 @@ async def check_scheduled_reports(context: ContextTypes.DEFAULT_TYPE):
             logger.error(f"Ошибка при отправке запланированного отчета: {e}")
 
 
-# Инициализируем файлы при запуске
+# Инициализируем файлы при запуске программы
 init_sent_reports_file()
 init_scheduled_reports_file()
 
